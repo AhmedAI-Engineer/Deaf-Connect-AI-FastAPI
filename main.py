@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
 import numpy as np
-import base64, io, os, tempfile, uvicorn
+import base64, os, tempfile, uvicorn
 
 # ── Load model once at startup ────────────────────────────────────────────────
 from tensorflow.keras.models import load_model
@@ -86,7 +86,7 @@ def build_sentence(words: list) -> str:
     return s + ("?" if key and key[0] in ("who","what","can") else ".")
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  FASTAPI APP
+# FASTAPI APP
 # ══════════════════════════════════════════════════════════════════════════════
 app = FastAPI(
     title       = "Deaf Connect AI API",
@@ -104,26 +104,26 @@ app.add_middleware(
 )
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  REQUEST / RESPONSE MODELS
+# REQUEST / RESPONSE MODELS
 # ══════════════════════════════════════════════════════════════════════════════
 class PredictRequest(BaseModel):
     """126 landmark values from frontend MediaPipe"""
-    landmarks: List[float]          # length 126 (or 63 for 1-hand model)
+    landmarks: List[float]   # length 126 (or 63 for 1-hand model)
     confidence_threshold: float = 0.65
 
 class PredictResponse(BaseModel):
-    label:      str
+    label: str
     confidence: float
-    all_probs:  dict       # {label: probability}
-    model_ok:   bool
+    all_probs: dict          # {label: probability}
+    model_ok: bool
 
 class SentenceRequest(BaseModel):
     words: List[str]
 
 class SentenceResponse(BaseModel):
     sentence: str
-    words:    List[str]
-    matched:  bool         # True if exact match found
+    words: List[str]
+    matched: bool            # True if exact match found
 
 class SpeakRequest(BaseModel):
     text: str
@@ -131,20 +131,20 @@ class SpeakRequest(BaseModel):
     volume: float = 1.0
 
 class SpeakResponse(BaseModel):
-    audio_base64: str      # WAV file as base64 string
-    text:         str
+    audio_base64: str        # WAV file as base64 string
+    text: str
 
 class TranscribeRequest(BaseModel):
-    audio_base64: str      # base64 encoded WAV/MP3 from frontend
-    language:     str = "en-US"
+    audio_base64: str        # base64 encoded WAV/AIFF/FLAC from frontend
+    language: str = "en-US"
 
 class TranscribeResponse(BaseModel):
-    text:    str
+    text: str
     success: bool
-    error:   Optional[str] = None
+    error: Optional[str] = None
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  ENDPOINTS
+# ENDPOINTS
 # ══════════════════════════════════════════════════════════════════════════════
 
 @app.get("/health")
@@ -169,8 +169,7 @@ def get_sentences():
 @app.post("/predict", response_model=PredictResponse)
 def predict(req: PredictRequest):
     if not MODEL_OK:
-        raise HTTPException(status_code=503,
-                            detail="Model not loaded. Check server logs.")
+        raise HTTPException(status_code=503, detail="Model not loaded. Check server logs.")
 
     lm = np.array(req.landmarks, dtype=np.float32)
 
@@ -187,7 +186,6 @@ def predict(req: PredictRequest):
 
     features = lm.reshape(1, -1)
     pred     = ai_model.predict(features, verbose=0)[0]
-
     cls      = int(np.argmax(pred))
     conf     = float(np.max(pred))
     label    = LABELS[cls] if cls < len(LABELS) else "unknown"
@@ -205,11 +203,9 @@ def predict(req: PredictRequest):
 def sentence_endpoint(req: SentenceRequest):
     if not req.words:
         raise HTTPException(status_code=400, detail="words list is empty")
-
     sentence = build_sentence(req.words)
     key      = tuple(w.lower() for w in req.words)
     matched  = key in SENT_MAP
-
     return SentenceResponse(
         sentence = sentence,
         words    = req.words,
@@ -219,62 +215,94 @@ def sentence_endpoint(req: SentenceRequest):
 # ── TEXT TO SPEECH ────────────────────────────────────────────────────────────
 @app.post("/speak", response_model=SpeakResponse)
 def speak_endpoint(req: SpeakRequest):
+    tmp_path = None
     try:
-        import pyttsx3, wave, struct
+        import pyttsx3
 
-        # Generate TTS to a temp WAV file
-        tmp_path = os.path.join(tempfile.gettempdir(), "_dc_tts.wav")
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
 
-        engine = pyttsx3.init()
-        engine.setProperty("rate",   req.rate)
-        engine.setProperty("volume", req.volume)
-        engine.save_to_file(req.text, tmp_path)
-        engine.runAndWait()
-        engine.stop()
+        try:
+            engine = pyttsx3.init()
+            engine.setProperty("rate", req.rate)
+            engine.setProperty("volume", req.volume)
+            engine.save_to_file(req.text, tmp_path)
+            engine.runAndWait()
+            engine.stop()
+        except Exception as tts_err:
+            raise HTTPException(
+                status_code=503,
+                detail=f"TTS driver unavailable ({tts_err}). Fall back to browser speech synthesis."
+            )
 
-        # Read and encode as base64
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise HTTPException(
+                status_code=503,
+                detail="TTS engine did not generate audio output. Fall back to browser speech synthesis."
+            )
+
         with open(tmp_path, "rb") as f:
-            audio_bytes  = f.read()
+            audio_bytes = f.read()
         audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
-
         return SpeakResponse(audio_base64=audio_b64, text=req.text)
-
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"TTS error: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"TTS service unavailable: {str(e)}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 # ── SPEECH TO TEXT ────────────────────────────────────────────────────────────
 @app.post("/transcribe", response_model=TranscribeResponse)
 def transcribe_endpoint(req: TranscribeRequest):
+    tmp_path = None
     try:
         import speech_recognition as sr
 
-        # Decode base64 audio
-        audio_bytes = base64.b64decode(req.audio_base64)
-        tmp_path    = os.path.join(tempfile.gettempdir(), "_dc_stt.wav")
-        with open(tmp_path, "wb") as f:
-            f.write(audio_bytes)
+        try:
+            audio_bytes = base64.b64decode(req.audio_base64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid base64-encoded audio payload.")
 
-        # Recognise
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
+
         recogniser = sr.Recognizer()
-        with sr.AudioFile(tmp_path) as source:
-            data = recogniser.record(source)
+        try:
+            with sr.AudioFile(tmp_path) as source:
+                data = recogniser.record(source)
+        except Exception as audio_err:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported or corrupted audio format. Please provide PCM WAV, AIFF, or FLAC audio ({audio_err})."
+            )
+
         text = recogniser.recognize_google(data, language=req.language)
-
         return TranscribeResponse(text=text, success=True)
-
     except sr.UnknownValueError:
         return TranscribeResponse(
-            text="", success=False,
-            error="Could not understand speech.")
+            text="", success=False, error="Could not understand speech.")
     except sr.RequestError as e:
         return TranscribeResponse(
-            text="", success=False,
-            error=f"Google Speech API error: {e}")
+            text="", success=False, error=f"Google Speech API error: {e}")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"STT error: {str(e)}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  RUN
+# RUN
 # ══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
